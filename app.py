@@ -54,7 +54,7 @@ async def obs_request(request_type: str, request_data: dict | None = None):
     request_id = str(uuid.uuid4())
 
     async with websockets.connect(uri, max_size=10 * 1024 * 1024) as ws:
-        hello = json.loads(await ws.recv())
+        hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
         hello_data = hello.get("d", {})
 
         # Identify is mandatory in obs-websocket v5, with or without a
@@ -69,7 +69,7 @@ async def obs_request(request_type: str, request_data: dict | None = None):
                 hello_data["authentication"]["challenge"],
             )
         await ws.send(json.dumps(identify))
-        identified = json.loads(await ws.recv())
+        identified = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
         if identified.get("op") != 2:
             raise RuntimeError("OBS WebSocket authentication failed")
 
@@ -83,7 +83,7 @@ async def obs_request(request_type: str, request_data: dict | None = None):
         }))
 
         while True:
-            message = json.loads(await ws.recv())
+            message = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
             if message.get("op") == 7 and message["d"].get("requestId") == request_id:
                 result = message["d"]
                 if not result.get("requestStatus", {}).get("result", False):
@@ -444,6 +444,73 @@ FIND_FS_RECT_SCRIPT = """
 CHECK_FS_SCRIPT = "document.fullscreenElement ? 'fullscreen' : 'not fullscreen'"
 
 
+# Read-only inventory of one CDP page: what video (if any) it holds, and
+# whether it has play / fullscreen controls. Used to find which of OBS
+# Chromium's pages actually contains the player: the Browser Source page
+# itself often holds only a shell, with the video inside a cross-origin
+# embed iframe that top-page JavaScript cannot see.
+VIDEO_PROBE_SCRIPT = """
+// VIDEO_PROBE
+(() => {
+  const isVisible = (el) => {
+    if (!el || !el.getBoundingClientRect) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return false;
+    const style = getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0';
+  };
+
+  const collectVideos = (doc, out) => {
+    out = out || [];
+    const scan = (root) => {
+      root.querySelectorAll('video').forEach((v) => out.push(v));
+      root.querySelectorAll('*').forEach((el) => {
+        if (el.shadowRoot) scan(el.shadowRoot);
+      });
+      root.querySelectorAll('iframe').forEach((frame) => {
+        try {
+          const d = frame.contentDocument;
+          if (d) collectVideos(d, out);
+        } catch (e) { /* cross-origin frame: skip */ }
+      });
+    };
+    scan(doc);
+    return out;
+  };
+
+  const videos = collectVideos(document, []);
+  let best = null;
+  let bestArea = 0;
+  videos.forEach((v) => {
+    if (!isVisible(v)) return;
+    const rect = v.getBoundingClientRect();
+    const area = rect.width * rect.height;
+    if (area > bestArea) {
+      bestArea = area;
+      best = {
+        w: Math.round(rect.width),
+        h: Math.round(rect.height),
+        paused: v.paused,
+        time: +v.currentTime.toFixed(1),
+        duration: v.duration && isFinite(v.duration) ? +v.duration.toFixed(1) : null,
+        readyState: v.readyState,
+        src: (v.currentSrc || v.src || '').slice(0, 120),
+      };
+    }
+  });
+
+  return {
+    url: location.href,
+    videos: videos.length,
+    best: best,
+    hasPlayButton: !!document.querySelector('button[aria-label*="play" i], button[title*="play" i], [class*="play-button" i], [class*="big-play" i]'),
+    hasFsButton: !!document.querySelector('button[aria-label*="fullscreen" i], button[aria-label*="full screen" i], button[title*="fullscreen" i], [class*="fullscreen" i], [class*="full-screen" i]'),
+    iframes: document.querySelectorAll('iframe').length,
+  };
+})()
+"""
+
+
 async def get_browser_source_url():
     """Ask OBS for the Browser Source's current URL.
 
@@ -476,7 +543,13 @@ def _same_location(obs_url, target_url):
     return target_path == obs_path or target_path.startswith(obs_path + "/")
 
 
-async def find_browser_source_target():
+async def list_page_targets():
+    """Every page OBS Chromium has open, including out-of-process iframes.
+
+    A cross-origin embed iframe is its own page target with its own
+    debugger URL, which is how the video inside it can be reached even
+    though the top page's JavaScript cannot see across the origin.
+    """
     url = f"http://{OBS_CDP_HOST}:{OBS_CDP_PORT}/json/list"
 
     async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
@@ -484,7 +557,11 @@ async def find_browser_source_target():
         response.raise_for_status()
         targets = response.json()
 
-    pages = [target for target in targets if target.get("type") == "page"]
+    return [target for target in targets if target.get("type") == "page"]
+
+
+async def find_browser_source_target():
+    pages = await list_page_targets()
 
     # 1. The URL OBS reports for the named Browser Source.
     obs_url = await get_browser_source_url()
@@ -515,12 +592,11 @@ async def find_browser_source_target():
     )
 
 
-async def run_in_browser_source(expression: str):
-    target = await find_browser_source_target()
+async def _cdp_evaluate(target, expression, timeout=10):
+    """Run JavaScript in one CDP page target and return its value."""
     websocket_url = target.get("webSocketDebuggerUrl")
-
     if not websocket_url:
-        raise RuntimeError("The matching Browser Source has no debugger WebSocket URL.")
+        raise RuntimeError("The page has no debugger WebSocket URL.")
 
     async with websockets.connect(websocket_url, max_size=10 * 1024 * 1024) as ws:
         await ws.send(json.dumps({
@@ -534,7 +610,7 @@ async def run_in_browser_source(expression: str):
         }))
 
         while True:
-            message = json.loads(await ws.recv())
+            message = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
             if message.get("id") == 1:
                 result = message.get("result", {})
                 if "error" in result:
@@ -549,15 +625,61 @@ async def run_in_browser_source(expression: str):
                 return value
 
 
-async def fullscreen_via_trusted_click():
+async def run_in_target(target, expression):
+    return await _cdp_evaluate(target, expression, timeout=30)
+
+
+async def probe_target(target):
+    """VIDEO_PROBE inventory of one page, or None when it cannot be read."""
+    try:
+        probe = await _cdp_evaluate(target, VIDEO_PROBE_SCRIPT, timeout=5)
+        return probe if isinstance(probe, dict) else None
+    except Exception:
+        return None
+
+
+async def find_video_target():
+    """The CDP page that actually holds the player video.
+
+    The Browser Source page first (it may hold the video directly), then
+    every other page OBS Chromium has open: a cross-origin embed iframe
+    is a page of its own, and that is where the video usually lives.
+    Returns (target, probe), or None when no page has a video or a
+    play/fullscreen control.
+    """
+    pages = await list_page_targets()
+
+    ordered = []
+    try:
+        source = await find_browser_source_target()
+        ordered.append(source)
+    except Exception:
+        pass
+    ordered.extend(t for t in pages if t not in ordered)
+
+    with_controls = None
+    for target in ordered:
+        probe = await probe_target(target)
+        if not probe:
+            continue
+        if probe.get("best"):
+            return (target, probe)
+        if with_controls is None and (probe.get("hasPlayButton") or probe.get("hasFsButton")):
+            with_controls = (target, probe)
+
+    return with_controls
+
+
+async def fullscreen_via_trusted_click(target):
     """Click the player's fullscreen control with a real CDP mouse event.
 
     A JavaScript .click() is not a user gesture, and Chromium refuses
     requestFullscreen without one. Input.dispatchMouseEvent is a trusted
     input event, so the player's own fullscreen handler runs as if the
-    icon had been tapped. Returns True when the page went fullscreen.
+    icon had been tapped. The click goes to the same page that holds the
+    video, so its coordinates are in that page's viewport. Returns True
+    when the page went fullscreen.
     """
-    target = await find_browser_source_target()
     websocket_url = target.get("webSocketDebuggerUrl")
 
     if not websocket_url:
@@ -567,7 +689,7 @@ async def fullscreen_via_trusted_click():
         async def call(method, params, call_id):
             await ws.send(json.dumps({"id": call_id, "method": method, "params": params}))
             while True:
-                message = json.loads(await ws.recv())
+                message = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
                 if message.get("id") == call_id:
                     return message.get("result", {})
 
@@ -641,10 +763,36 @@ async def set_url(url: str = Form(...)):
         return {"ok": False, "error": str(error)}
 
 
+@app.get("/diagnose")
+async def diagnose():
+    """What OBS Chromium actually holds: every page and its video inventory.
+
+    Shows which page the video lives in, so a "no video found" can be
+    traced to the right target instead of guessed at.
+    """
+    try:
+        pages = await list_page_targets()
+        obs_url = await get_browser_source_url()
+        results = []
+        for target in pages:
+            results.append({"url": target.get("url"), "probe": await probe_target(target)})
+        return {
+            "obs_connected": True,
+            "obs_browser_source_url": obs_url,
+            "targets": results,
+        }
+    except Exception as error:
+        return {"obs_connected": False, "error": str(error)}
+
+
 @app.post("/play")
 async def play():
     try:
-        result = await run_in_browser_source(PLAY_SCRIPT)
+        found = await find_video_target()
+        if not found:
+            return {"ok": False, "error": "No video element or play button was found in any OBS page."}
+        target, _probe = found
+        result = await run_in_target(target, PLAY_SCRIPT)
         return {"ok": True, "result": result}
     except Exception as error:
         return {"ok": False, "error": str(error)}
@@ -653,7 +801,11 @@ async def play():
 @app.post("/fullscreen")
 async def fullscreen():
     try:
-        result = await run_in_browser_source(FULLSCREEN_SCRIPT)
+        found = await find_video_target()
+        if not found:
+            return {"ok": False, "error": "Could not fullscreen the video: No video found in any OBS page."}
+        target, _probe = found
+        result = await run_in_target(target, FULLSCREEN_SCRIPT)
         if isinstance(result, str) and (
             result.startswith("Fullscreen") or result.startswith("Video is fullscreen")
         ):
@@ -661,9 +813,9 @@ async def fullscreen():
 
         # A JavaScript click is not a user gesture, so the player's
         # fullscreen handler may have refused it. Retry with a trusted
-        # CDP mouse click on the same control.
+        # CDP mouse click on the same control, in the same page.
         try:
-            if await fullscreen_via_trusted_click():
+            if await fullscreen_via_trusted_click(target):
                 return {"ok": True, "result": "Fullscreen (clicked the player's fullscreen button)."}
         except Exception:
             pass
