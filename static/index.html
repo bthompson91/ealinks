@@ -97,6 +97,13 @@
     .stop { background: var(--red); color: white; }
     .apply { background: var(--blue); color: white; }
     .play { background: var(--amber); color: #201200; }
+    .fullscreen { background: #1e293b; color: var(--text); border: 1px solid var(--line); }
+    .ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); margin-top: 10px; }
+
+    button:disabled { opacity: .55; cursor: default; }
+
+    .preview-wrap:fullscreen { background: black; }
+    .preview-wrap:fullscreen .preview { height: 100%; aspect-ratio: auto; border-radius: 0; }
 
     .message {
       margin-top: 10px;
@@ -124,7 +131,11 @@
           <div class="value" id="obs">Checking…</div>
         </div>
       </div>
-      <iframe class="preview" src="__STREAM_PREVIEW_URL__" allowfullscreen allow="autoplay; fullscreen"></iframe>
+      <div class="preview-wrap" id="previewWrap">
+        <iframe class="preview" id="preview" src="__STREAM_PREVIEW_URL__" allowfullscreen allow="autoplay; fullscreen"></iframe>
+      </div>
+      <button class="ghost" onclick="fullscreenPreview()">Fullscreen preview</button>
+      <div class="message" id="previewMessage"></div>
     </div>
 
     <div class="card">
@@ -132,7 +143,9 @@
       <input id="url" type="url" placeholder="https://example.com" autocomplete="off">
       <button class="apply" onclick="setUrl()">Update browser source</button>
       <div style="height: 10px"></div>
-      <button class="play" onclick="startPlayback()">Start playback</button>
+      <button class="play" id="playButton" onclick="startPlayback()">Start playback</button>
+      <div style="height: 10px"></div>
+      <button class="fullscreen" id="fullscreenButton" onclick="fullscreenVideo()">Fullscreen video in OBS</button>
       <div class="message" id="urlMessage"></div>
     </div>
 
@@ -221,19 +234,80 @@
     }
 
     async function startPlayback() {
+      const button = document.getElementById('playButton');
       const message = document.getElementById('urlMessage');
       message.className = 'message';
       message.textContent = 'Starting playback in Browser Source…';
+      button.disabled = true;
 
-      const response = await fetch('/play', { method: 'POST' });
-      const data = await response.json();
+      try {
+        // The server-side script polls the Browser Source for up to 15s,
+        // so a slow-loading player page is covered by one tap.
+        const response = await fetch('/play', { method: 'POST' });
+        const data = await response.json();
 
-      if (data.ok) {
-        message.className = 'message success';
-        message.textContent = data.result || 'Playback started.';
-      } else {
+        if (data.ok) {
+          message.className = 'message success';
+          message.textContent = data.result || 'Playback started.';
+        } else {
+          message.className = 'message error';
+          message.textContent = data.error || 'Could not start playback.';
+        }
+      } catch {
         message.className = 'message error';
-        message.textContent = data.error || 'Could not start playback.';
+        message.textContent = 'Could not reach the ealinks server.';
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function fullscreenVideo() {
+      const button = document.getElementById('fullscreenButton');
+      const message = document.getElementById('urlMessage');
+      message.className = 'message';
+      message.textContent = 'Making the video fullscreen in OBS…';
+      button.disabled = true;
+
+      try {
+        const response = await fetch('/fullscreen', { method: 'POST' });
+        const data = await response.json();
+
+        if (data.ok) {
+          message.className = 'message success';
+          message.textContent = data.result || 'Video is fullscreen.';
+        } else {
+          message.className = 'message error';
+          message.textContent = data.error || 'Could not fullscreen the video.';
+        }
+      } catch {
+        message.className = 'message error';
+        message.textContent = 'Could not reach the ealinks server.';
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function fullscreenPreview() {
+      const wrap = document.getElementById('previewWrap');
+      const message = document.getElementById('previewMessage');
+
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        return;
+      }
+
+      try {
+        if (wrap.requestFullscreen) {
+          await wrap.requestFullscreen();
+        } else if (wrap.webkitRequestFullscreen) {
+          wrap.webkitRequestFullscreen();
+        } else {
+          message.className = 'message error';
+          message.textContent = 'Fullscreen is not available for the preview in this browser.';
+        }
+      } catch {
+        message.className = 'message error';
+        message.textContent = 'The preview could not go fullscreen.';
       }
     }
 
